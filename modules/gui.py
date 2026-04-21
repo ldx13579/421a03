@@ -5,107 +5,148 @@ from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk
 from typing import Optional, Dict, Any
 import os
+import sys
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config import (
+    logger, validate_image, validate_file_path, 
+    check_gui_available, safe_get_image_shape,
+    DEFAULT_PARAMS, SUPPORTED_FORMATS
+)
 
 from .preprocessing import Preprocessor
 from .edge_detection import EdgeDetector
 from .optimization import EdgeOptimizer
 from .comparison import ComparisonViewer
-from config import DEFAULT_PARAMS, SUPPORTED_FORMATS
+
 
 class EdgeDetectionGUI:
     def __init__(self, root: Optional[tk.Tk] = None):
-        if root is None:
-            self.root = tk.Tk()
-        else:
-            self.root = root
+        logger.info("初始化EdgeDetectionGUI...")
         
-        self.root.title("基于OpenCV的图像边缘检测系统")
-        self.root.geometry("1400x800")
-        self.root.minsize(1200, 700)
+        if not check_gui_available():
+            error_msg = "GUI环境不可用。请在支持图形界面的环境中运行此程序。"
+            logger.error(error_msg)
+            raise RuntimeError(error_msg)
         
-        self.current_image: Optional[np.ndarray] = None
-        self.gray_image: Optional[np.ndarray] = None
-        self.denoised_image: Optional[np.ndarray] = None
-        self.edge_result: Optional[np.ndarray] = None
-        self.optimized_result: Optional[np.ndarray] = None
-        
-        self.preprocessor = Preprocessor(**DEFAULT_PARAMS["preprocessing"])
-        self.edge_detector = EdgeDetector()
-        self.edge_optimizer = EdgeOptimizer()
-        self.comparison_viewer = ComparisonViewer()
-        
-        self.current_algorithm = tk.StringVar(value="canny")
-        self.blur_method = tk.StringVar(value="gaussian")
-        self.show_optimized = tk.BooleanVar(value=False)
-        
-        self._create_menu()
-        self._create_main_layout()
-        self._bind_events()
+        try:
+            if root is None:
+                self.root = tk.Tk()
+            else:
+                self.root = root
+            
+            self.root.title("基于OpenCV的图像边缘检测系统")
+            self.root.geometry("1400x800")
+            self.root.minsize(1200, 700)
+            
+            self.current_image: Optional[np.ndarray] = None
+            self.gray_image: Optional[np.ndarray] = None
+            self.denoised_image: Optional[np.ndarray] = None
+            self.edge_result: Optional[np.ndarray] = None
+            self.optimized_result: Optional[np.ndarray] = None
+            
+            self.preprocessor = Preprocessor(**DEFAULT_PARAMS["preprocessing"])
+            self.edge_detector = EdgeDetector()
+            self.edge_optimizer = EdgeOptimizer()
+            self.comparison_viewer = ComparisonViewer()
+            
+            self.current_algorithm = tk.StringVar(value="canny")
+            self.blur_method = tk.StringVar(value="gaussian")
+            self.show_optimized = tk.BooleanVar(value=False)
+            
+            self._create_menu()
+            self._create_main_layout()
+            self._bind_events()
+            
+            logger.info("EdgeDetectionGUI初始化完成")
+            
+        except Exception as e:
+            logger.error(f"GUI初始化失败: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            raise
     
     def _create_menu(self):
-        menubar = tk.Menu(self.root)
-        self.root.config(menu=menubar)
-        
-        file_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="文件", menu=file_menu)
-        file_menu.add_command(label="打开图像", command=self._open_image)
-        file_menu.add_separator()
-        file_menu.add_command(label="保存结果", command=self._save_result)
-        file_menu.add_separator()
-        file_menu.add_command(label="退出", command=self.root.quit)
-        
-        help_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="帮助", menu=help_menu)
-        help_menu.add_command(label="关于", command=self._show_about)
+        try:
+            menubar = tk.Menu(self.root)
+            self.root.config(menu=menubar)
+            
+            file_menu = tk.Menu(menubar, tearoff=0)
+            menubar.add_cascade(label="文件", menu=file_menu)
+            file_menu.add_command(label="打开图像", command=self._open_image)
+            file_menu.add_separator()
+            file_menu.add_command(label="保存结果", command=self._save_result)
+            file_menu.add_separator()
+            file_menu.add_command(label="退出", command=self.root.quit)
+            
+            help_menu = tk.Menu(menubar, tearoff=0)
+            menubar.add_cascade(label="帮助", menu=help_menu)
+            help_menu.add_command(label="关于", command=self._show_about)
+            
+            logger.debug("菜单创建完成")
+        except Exception as e:
+            logger.error(f"创建菜单时发生异常: {type(e).__name__}: {e}")
     
     def _create_main_layout(self):
-        main_frame = ttk.Frame(self.root, padding=10)
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        
-        left_panel = ttk.Frame(main_frame, width=350)
-        left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
-        left_panel.pack_propagate(False)
-        
-        self._create_control_panel(left_panel)
-        
-        right_panel = ttk.Frame(main_frame)
-        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
-        
-        self._create_image_display(right_panel)
+        try:
+            main_frame = ttk.Frame(self.root, padding=10)
+            main_frame.pack(fill=tk.BOTH, expand=True)
+            
+            left_panel = ttk.Frame(main_frame, width=350)
+            left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+            left_panel.pack_propagate(False)
+            
+            self._create_control_panel(left_panel)
+            
+            right_panel = ttk.Frame(main_frame)
+            right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+            
+            self._create_image_display(right_panel)
+            
+            logger.debug("主布局创建完成")
+        except Exception as e:
+            logger.error(f"创建主布局时发生异常: {type(e).__name__}: {e}")
+            raise
     
     def _create_control_panel(self, parent):
-        canvas = tk.Canvas(parent, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        scrollable_frame = ttk.Frame(canvas)
-        
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        
-        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        
-        self._create_file_controls(scrollable_frame)
-        
-        ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
-        
-        self._create_preprocessing_controls(scrollable_frame)
-        
-        ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
-        
-        self._create_algorithm_controls(scrollable_frame)
-        
-        ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
-        
-        self._create_optimization_controls(scrollable_frame)
-        
-        ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
-        
-        self._create_comparison_controls(scrollable_frame)
+        try:
+            canvas = tk.Canvas(parent, highlightthickness=0)
+            scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+            scrollable_frame = ttk.Frame(canvas)
+            
+            scrollable_frame.bind(
+                "<Configure>",
+                lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+            )
+            
+            canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+            canvas.configure(yscrollcommand=scrollbar.set)
+            
+            canvas.pack(side="left", fill="both", expand=True)
+            scrollbar.pack(side="right", fill="y")
+            
+            self._create_file_controls(scrollable_frame)
+            
+            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+            
+            self._create_preprocessing_controls(scrollable_frame)
+            
+            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+            
+            self._create_algorithm_controls(scrollable_frame)
+            
+            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+            
+            self._create_optimization_controls(scrollable_frame)
+            
+            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+            
+            self._create_comparison_controls(scrollable_frame)
+            
+            logger.debug("控制面板创建完成")
+        except Exception as e:
+            logger.error(f"创建控制面板时发生异常: {type(e).__name__}: {e}")
+            raise
     
     def _create_file_controls(self, parent):
         frame = ttk.LabelFrame(parent, text="文件操作", padding=10)
@@ -162,17 +203,20 @@ class EdgeDetectionGUI:
         self._update_param_controls()
     
     def _update_param_controls(self):
-        for widget in self.param_frame.winfo_children():
-            widget.destroy()
-        
-        algorithm = self.current_algorithm.get()
-        
-        if algorithm == "canny":
-            self._create_canny_controls()
-        elif algorithm == "sobel":
-            self._create_sobel_controls()
-        elif algorithm == "laplacian":
-            self._create_laplacian_controls()
+        try:
+            for widget in self.param_frame.winfo_children():
+                widget.destroy()
+            
+            algorithm = self.current_algorithm.get()
+            
+            if algorithm == "canny":
+                self._create_canny_controls()
+            elif algorithm == "sobel":
+                self._create_sobel_controls()
+            elif algorithm == "laplacian":
+                self._create_laplacian_controls()
+        except Exception as e:
+            logger.error(f"更新参数控件时发生异常: {type(e).__name__}: {e}")
     
     def _create_canny_controls(self):
         ttk.Label(self.param_frame, text="低阈值 (Threshold1):").pack(anchor="w")
@@ -264,18 +308,24 @@ class EdgeDetectionGUI:
         ttk.Button(frame, text="Sobel核大小对比", command=self._show_sobel_comparison).pack(fill="x", pady=2)
     
     def _create_image_display(self, parent):
-        notebook = ttk.Notebook(parent)
-        notebook.pack(fill=tk.BOTH, expand=True)
-        
-        single_frame = ttk.Frame(notebook)
-        notebook.add(single_frame, text="单图显示")
-        
-        self._create_single_view(single_frame)
-        
-        compare_frame = ttk.Frame(notebook)
-        notebook.add(compare_frame, text="对比显示")
-        
-        self._create_compare_view(compare_frame)
+        try:
+            notebook = ttk.Notebook(parent)
+            notebook.pack(fill=tk.BOTH, expand=True)
+            
+            single_frame = ttk.Frame(notebook)
+            notebook.add(single_frame, text="单图显示")
+            
+            self._create_single_view(single_frame)
+            
+            compare_frame = ttk.Frame(notebook)
+            notebook.add(compare_frame, text="对比显示")
+            
+            self._create_compare_view(compare_frame)
+            
+            logger.debug("图像显示区域创建完成")
+        except Exception as e:
+            logger.error(f"创建图像显示区域时发生异常: {type(e).__name__}: {e}")
+            raise
     
     def _create_single_view(self, parent):
         self.single_canvas = tk.Canvas(parent, bg="#2b2b2b", highlightthickness=0)
@@ -313,99 +363,168 @@ class EdgeDetectionGUI:
         self.root.bind("<Control-s>", lambda e: self._save_result())
     
     def _open_image(self):
-        filetypes = [
-            ("图像文件", "*.jpg *.jpeg *.png *.bmp"),
-            ("JPEG文件", "*.jpg *.jpeg"),
-            ("PNG文件", "*.png"),
-            ("BMP文件", "*.bmp"),
-            ("所有文件", "*.*")
-        ]
-        
-        filepath = filedialog.askopenfilename(
-            title="选择图像文件",
-            filetypes=filetypes
-        )
-        
-        if filepath:
-            ext = os.path.splitext(filepath)[1].lower()
-            if ext not in SUPPORTED_FORMATS:
-                messagebox.showerror("错误", f"不支持的图像格式: {ext}\n支持的格式: {', '.join(SUPPORTED_FORMATS)}")
+        try:
+            logger.info("打开文件对话框...")
+            
+            filetypes = [
+                ("图像文件", "*.jpg *.jpeg *.png *.bmp"),
+                ("JPEG文件", "*.jpg *.jpeg"),
+                ("PNG文件", "*.png"),
+                ("BMP文件", "*.bmp"),
+                ("所有文件", "*.*")
+            ]
+            
+            filepath = filedialog.askopenfilename(
+                title="选择图像文件",
+                filetypes=filetypes
+            )
+            
+            if not filepath:
+                logger.debug("用户取消了文件选择")
                 return
             
-            self.current_image = self.preprocessor.read_image(filepath)
+            logger.info(f"用户选择了文件: {filepath}")
+            
+            valid, error_msg = validate_file_path(filepath, check_exists=True)
+            if not valid:
+                logger.error(f"文件路径验证失败: {error_msg}")
+                messagebox.showerror("错误", f"无效的文件路径:\n{error_msg}")
+                return
+            
+            ext = os.path.splitext(filepath)[1].lower()
+            if ext not in SUPPORTED_FORMATS:
+                error_msg = f"不支持的图像格式: {ext}\n支持的格式: {', '.join(SUPPORTED_FORMATS)}"
+                logger.error(error_msg)
+                messagebox.showerror("错误", error_msg)
+                return
+            
+            try:
+                self.current_image = self.preprocessor.read_image(filepath)
+            except Exception as e:
+                error_msg = f"无法读取图像文件:\n{str(e)}"
+                logger.error(error_msg)
+                logger.error(traceback.format_exc())
+                messagebox.showerror("错误", error_msg)
+                return
             
             if self.current_image is not None:
                 self.file_label.config(text=os.path.basename(filepath))
                 self._process_image()
                 self._update_display()
+                logger.info(f"图像加载成功: {filepath}")
             else:
                 messagebox.showerror("错误", "无法读取图像文件")
+                
+        except Exception as e:
+            logger.error(f"打开图像时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            messagebox.showerror("错误", f"打开图像时发生错误:\n{str(e)}")
     
     def _save_result(self):
-        if self.edge_result is None:
-            messagebox.showwarning("警告", "没有可保存的边缘检测结果")
-            return
-        
-        filetypes = [
-            ("PNG文件", "*.png"),
-            ("JPEG文件", "*.jpg *.jpeg"),
-            ("BMP文件", "*.bmp")
-        ]
-        
-        filepath = filedialog.asksaveasfilename(
-            title="保存结果",
-            defaultextension=".png",
-            filetypes=filetypes
-        )
-        
-        if filepath:
+        try:
+            if self.edge_result is None:
+                messagebox.showwarning("警告", "没有可保存的边缘检测结果")
+                return
+            
+            filetypes = [
+                ("PNG文件", "*.png"),
+                ("JPEG文件", "*.jpg *.jpeg"),
+                ("BMP文件", "*.bmp")
+            ]
+            
+            filepath = filedialog.asksaveasfilename(
+                title="保存结果",
+                defaultextension=".png",
+                filetypes=filetypes
+            )
+            
+            if not filepath:
+                return
+            
+            valid, error_msg = validate_file_path(filepath, check_exists=False)
+            if not valid and filepath:
+                logger.warning(f"输出路径警告: {error_msg}")
+            
             result_to_save = self.optimized_result if self.show_optimized.get() else self.edge_result
+            
             if result_to_save is not None:
                 cv2.imwrite(filepath, result_to_save)
+                logger.info(f"结果已保存到: {filepath}")
                 messagebox.showinfo("成功", f"结果已保存到:\n{filepath}")
+            else:
+                messagebox.showwarning("警告", "没有可保存的结果")
+                
+        except Exception as e:
+            logger.error(f"保存结果时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            messagebox.showerror("错误", f"保存结果时发生错误:\n{str(e)}")
     
     def _process_image(self):
-        if self.current_image is None:
-            return
-        
-        blur_kernel = self.blur_kernel_var.get()
-        if blur_kernel % 2 == 0:
-            blur_kernel += 1
-        
-        blur_method = self.blur_method.get()
-        self.gray_image, self.denoised_image = self.preprocessor.preprocess(
-            self.current_image,
-            blur_method=blur_method,
-            kernel_size=blur_kernel
-        )
-        
-        self._detect_edges()
+        try:
+            if self.current_image is None:
+                logger.warning("_process_image: current_image为None")
+                return
+            
+            valid, error_msg = validate_image(self.current_image, allow_empty=False)
+            if not valid:
+                logger.error(f"_process_image: 图像验证失败 - {error_msg}")
+                return
+            
+            blur_kernel = self.blur_kernel_var.get()
+            if blur_kernel % 2 == 0:
+                blur_kernel += 1
+            
+            blur_method = self.blur_method.get()
+            logger.debug(f"开始预处理: blur_method={blur_method}, kernel_size={blur_kernel}")
+            
+            self.gray_image, self.denoised_image = self.preprocessor.preprocess(
+                self.current_image,
+                blur_method=blur_method,
+                kernel_size=blur_kernel
+            )
+            
+            self._detect_edges()
+            
+            logger.debug("图像处理完成")
+            
+        except Exception as e:
+            logger.error(f"处理图像时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            messagebox.showerror("错误", f"处理图像时发生错误:\n{str(e)}")
     
     def _detect_edges(self):
-        if self.denoised_image is None:
-            return
-        
-        algorithm = self.current_algorithm.get()
-        params = {}
-        
-        if algorithm == "canny":
-            params = {
-                "threshold1": self.canny_th1_var.get(),
-                "threshold2": self.canny_th2_var.get(),
-                "apertureSize": self.canny_aperture_var.get()
-            }
-        elif algorithm == "sobel":
-            params = {
-                "ksize": self.sobel_ksize_var.get(),
-                "dx": self.sobel_dx_var.get(),
-                "dy": self.sobel_dy_var.get()
-            }
-        elif algorithm == "laplacian":
-            params = {
-                "ksize": self.lap_ksize_var.get()
-            }
-        
         try:
+            if self.denoised_image is None:
+                logger.warning("_detect_edges: denoised_image为None")
+                return
+            
+            valid, error_msg = validate_image(self.denoised_image, allow_empty=False)
+            if not valid:
+                logger.error(f"_detect_edges: 图像验证失败 - {error_msg}")
+                return
+            
+            algorithm = self.current_algorithm.get()
+            params = {}
+            
+            if algorithm == "canny":
+                params = {
+                    "threshold1": self.canny_th1_var.get(),
+                    "threshold2": self.canny_th2_var.get(),
+                    "apertureSize": self.canny_aperture_var.get()
+                }
+            elif algorithm == "sobel":
+                params = {
+                    "ksize": self.sobel_ksize_var.get(),
+                    "dx": self.sobel_dx_var.get(),
+                    "dy": self.sobel_dy_var.get()
+                }
+            elif algorithm == "laplacian":
+                params = {
+                    "ksize": self.lap_ksize_var.get()
+                }
+            
+            logger.debug(f"开始边缘检测: algorithm={algorithm}, params={params}")
+            
             self.edge_result = self.edge_detector.detect(
                 self.denoised_image,
                 method=algorithm,
@@ -414,14 +533,27 @@ class EdgeDetectionGUI:
             
             if self.show_optimized.get():
                 self._optimize_edges()
+            
+            logger.debug("边缘检测完成")
+            
         except Exception as e:
-            messagebox.showerror("错误", f"边缘检测失败: {str(e)}")
+            logger.error(f"边缘检测时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            messagebox.showerror("错误", f"边缘检测失败:\n{str(e)}")
     
     def _optimize_edges(self):
-        if self.edge_result is None:
-            return
-        
         try:
+            if self.edge_result is None:
+                logger.warning("_optimize_edges: edge_result为None")
+                return
+            
+            valid, error_msg = validate_image(self.edge_result, allow_empty=False)
+            if not valid:
+                logger.error(f"_optimize_edges: 图像验证失败 - {error_msg}")
+                return
+            
+            logger.debug("开始边缘优化")
+            
             self.optimized_result = self.edge_optimizer.optimize(
                 self.edge_result,
                 remove_noise=True,
@@ -430,179 +562,303 @@ class EdgeDetectionGUI:
                 min_noise_area=self.opt_min_area_var.get(),
                 connect_kernel=self.opt_kernel_var.get()
             )
+            
+            logger.debug("边缘优化完成")
+            
         except Exception as e:
-            messagebox.showerror("错误", f"边缘优化失败: {str(e)}")
+            logger.error(f"边缘优化时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            messagebox.showerror("错误", f"边缘优化失败:\n{str(e)}")
     
     def _update_display(self):
-        self._update_single_view()
-        self._update_compare_view()
+        try:
+            self._update_single_view()
+            self._update_compare_view()
+        except Exception as e:
+            logger.error(f"更新显示时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
     
     def _update_single_view(self):
-        if self.current_image is None:
-            return
-        
-        if self.show_optimized.get() and self.optimized_result is not None:
-            display_image = self.optimized_result
-        elif self.edge_result is not None:
-            display_image = self.edge_result
-        else:
-            display_image = self.current_image
-        
-        self._display_image_on_canvas(display_image, self.single_canvas, "single")
+        try:
+            if self.current_image is None:
+                return
+            
+            if self.show_optimized.get() and self.optimized_result is not None:
+                display_image = self.optimized_result
+            elif self.edge_result is not None:
+                display_image = self.edge_result
+            else:
+                display_image = self.current_image
+            
+            self._display_image_on_canvas(display_image, self.single_canvas, "single")
+            
+        except Exception as e:
+            logger.error(f"更新单图显示时发生异常: {type(e).__name__}: {e}")
     
     def _update_compare_view(self):
-        if self.current_image is None:
-            return
+        try:
+            if self.current_image is None:
+                return
+            
+            self._display_image_on_canvas(self.current_image, self.original_canvas, "original")
+            
+            if self.show_optimized.get() and self.optimized_result is not None:
+                result_image = self.optimized_result
+            elif self.edge_result is not None:
+                result_image = self.edge_result
+            else:
+                result_image = self.gray_image
+            
+            if result_image is not None:
+                self._display_image_on_canvas(result_image, self.result_canvas, "result")
+                
+        except Exception as e:
+            logger.error(f"更新对比显示时发生异常: {type(e).__name__}: {e}")
+    
+    def _safe_convert_for_display(self, image: np.ndarray) -> np.ndarray:
+        """
+        安全地将图像转换为适合显示的格式
         
-        self._display_image_on_canvas(self.current_image, self.original_canvas, "original")
+        Args:
+            image: 输入图像
         
-        if self.show_optimized.get() and self.optimized_result is not None:
-            result_image = self.optimized_result
-        elif self.edge_result is not None:
-            result_image = self.edge_result
+        Returns:
+            适合PIL显示的RGB格式图像
+        """
+        valid, error_msg = validate_image(image, allow_empty=False)
+        if not valid:
+            logger.error(f"_safe_convert_for_display: 图像验证失败 - {error_msg}")
+            raise ValueError(error_msg)
+        
+        if len(image.shape) == 2:
+            return cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+        elif len(image.shape) == 3:
+            if image.shape[2] == 3:
+                return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            elif image.shape[2] == 4:
+                return cv2.cvtColor(image, cv2.COLOR_BGRA2RGBA)
+            else:
+                return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         else:
-            result_image = self.gray_image
-        
-        if result_image is not None:
-            self._display_image_on_canvas(result_image, self.result_canvas, "result")
+            return image
     
     def _display_image_on_canvas(self, image: np.ndarray, canvas: tk.Canvas, canvas_type: str):
-        if image is None:
-            return
-        
-        canvas_width = canvas.winfo_width()
-        canvas_height = canvas.winfo_height()
-        
-        if canvas_width < 10 or canvas_height < 10:
-            return
-        
-        if len(image.shape) == 3:
-            image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        else:
-            image_rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
-        
-        h, w = image_rgb.shape[:2]
-        scale = min(canvas_width / w, canvas_height / h) * 0.95
-        new_w = int(w * scale)
-        new_h = int(h * scale)
-        
-        if new_w < 1 or new_h < 1:
-            return
-        
-        resized = cv2.resize(image_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
-        
-        pil_image = Image.fromarray(resized)
-        photo = ImageTk.PhotoImage(pil_image)
-        
-        if canvas_type == "single":
-            self.single_image_ref = photo
-        elif canvas_type == "original":
-            self.original_image_ref = photo
-        elif canvas_type == "result":
-            self.result_image_ref = photo
-        
-        canvas.delete("all")
-        canvas.create_image(
-            canvas_width // 2,
-            canvas_height // 2,
-            anchor="center",
-            image=photo
-        )
+        try:
+            if image is None:
+                return
+            
+            valid, error_msg = validate_image(image, allow_empty=False)
+            if not valid:
+                logger.warning(f"_display_image_on_canvas: 图像验证失败 - {error_msg}")
+                return
+            
+            canvas_width = canvas.winfo_width()
+            canvas_height = canvas.winfo_height()
+            
+            if canvas_width < 10 or canvas_height < 10:
+                return
+            
+            image_rgb = self._safe_convert_for_display(image)
+            
+            h, w = image_rgb.shape[:2]
+            scale = min(canvas_width / w, canvas_height / h) * 0.95
+            new_w = int(w * scale)
+            new_h = int(h * scale)
+            
+            if new_w < 1 or new_h < 1:
+                return
+            
+            resized = cv2.resize(image_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            
+            pil_image = Image.fromarray(resized)
+            photo = ImageTk.PhotoImage(pil_image)
+            
+            if canvas_type == "single":
+                self.single_image_ref = photo
+            elif canvas_type == "original":
+                self.original_image_ref = photo
+            elif canvas_type == "result":
+                self.result_image_ref = photo
+            
+            canvas.delete("all")
+            canvas.create_image(
+                canvas_width // 2,
+                canvas_height // 2,
+                anchor="center",
+                image=photo
+            )
+            
+        except Exception as e:
+            logger.error(f"在画布上显示图像时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
     
     def _on_param_change(self, *args):
-        if hasattr(self, 'blur_kernel_label'):
-            self.blur_kernel_label.config(text=f"当前值: {self.blur_kernel_var.get()}")
-        if hasattr(self, 'canny_th1_label'):
-            self.canny_th1_label.config(text=f"当前值: {self.canny_th1_var.get()}")
-        if hasattr(self, 'canny_th2_label'):
-            self.canny_th2_label.config(text=f"当前值: {self.canny_th2_var.get()}")
-        if hasattr(self, 'opt_kernel_label'):
-            self.opt_kernel_label.config(text=f"当前值: {self.opt_kernel_var.get()}")
-        if hasattr(self, 'opt_min_area_label'):
-            self.opt_min_area_label.config(text=f"当前值: {self.opt_min_area_var.get()}")
-        
-        if self.current_image is not None:
-            self._process_image()
-            self._update_display()
+        try:
+            if hasattr(self, 'blur_kernel_label'):
+                self.blur_kernel_label.config(text=f"当前值: {self.blur_kernel_var.get()}")
+            if hasattr(self, 'canny_th1_label'):
+                self.canny_th1_label.config(text=f"当前值: {self.canny_th1_var.get()}")
+            if hasattr(self, 'canny_th2_label'):
+                self.canny_th2_label.config(text=f"当前值: {self.canny_th2_var.get()}")
+            if hasattr(self, 'opt_kernel_label'):
+                self.opt_kernel_label.config(text=f"当前值: {self.opt_kernel_var.get()}")
+            if hasattr(self, 'opt_min_area_label'):
+                self.opt_min_area_label.config(text=f"当前值: {self.opt_min_area_var.get()}")
+            
+            if self.current_image is not None:
+                self._process_image()
+                self._update_display()
+                
+        except Exception as e:
+            logger.error(f"参数改变时发生异常: {type(e).__name__}: {e}")
     
     def _on_algorithm_change(self):
-        self._update_param_controls()
-        if self.current_image is not None:
-            self._process_image()
-            self._update_display()
+        try:
+            self._update_param_controls()
+            if self.current_image is not None:
+                self._process_image()
+                self._update_display()
+        except Exception as e:
+            logger.error(f"算法改变时发生异常: {type(e).__name__}: {e}")
     
     def _on_canvas_resize(self, event):
-        if self.current_image is not None:
-            self._update_single_view()
+        try:
+            if self.current_image is not None:
+                self._update_single_view()
+        except Exception as e:
+            logger.error(f"画布调整大小时发生异常: {type(e).__name__}: {e}")
     
     def _on_compare_canvas_resize(self, event):
-        if self.current_image is not None:
-            self._update_compare_view()
+        try:
+            if self.current_image is not None:
+                self._update_compare_view()
+        except Exception as e:
+            logger.error(f"对比画布调整大小时发生异常: {type(e).__name__}: {e}")
     
     def _show_all_comparison(self):
-        if self.current_image is None:
-            messagebox.showwarning("警告", "请先加载图像")
-            return
-        
         try:
+            if self.current_image is None:
+                messagebox.showwarning("警告", "请先加载图像")
+                return
+            
+            valid, error_msg = validate_image(self.current_image, allow_empty=False)
+            if not valid:
+                messagebox.showerror("错误", f"图像无效: {error_msg}")
+                return
+            
+            logger.info("开始显示所有算法对比")
+            
             results = self.comparison_viewer.compare_all_methods(self.current_image)
-            self.comparison_viewer.show_comparison(results, figsize=(16, 10), cols=3)
+            success = self.comparison_viewer.show_comparison(results, figsize=(16, 10), cols=3)
+            
+            if not success:
+                messagebox.showinfo("提示", "无GUI环境，无法显示图像。\n请使用保存功能将结果保存到文件。")
+                
         except Exception as e:
-            messagebox.showerror("错误", f"对比显示失败: {str(e)}")
+            logger.error(f"显示所有算法对比时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            messagebox.showerror("错误", f"对比显示失败:\n{str(e)}")
     
     def _show_canny_comparison(self):
-        if self.current_image is None:
-            messagebox.showwarning("警告", "请先加载图像")
-            return
-        
         try:
+            if self.current_image is None:
+                messagebox.showwarning("警告", "请先加载图像")
+                return
+            
+            valid, error_msg = validate_image(self.current_image, allow_empty=False)
+            if not valid:
+                messagebox.showerror("错误", f"图像无效: {error_msg}")
+                return
+            
+            logger.info("开始显示Canny参数对比")
+            
             results = self.comparison_viewer.create_param_grid_comparison(
                 self.current_image,
                 method="canny",
                 param_name="threshold1",
                 param_values=[30, 50, 100, 150]
             )
-            self.comparison_viewer.show_comparison(results, figsize=(14, 8), cols=3)
+            success = self.comparison_viewer.show_comparison(results, figsize=(14, 8), cols=3)
+            
+            if not success:
+                messagebox.showinfo("提示", "无GUI环境，无法显示图像。")
+                
         except Exception as e:
-            messagebox.showerror("错误", f"对比显示失败: {str(e)}")
+            logger.error(f"显示Canny对比时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            messagebox.showerror("错误", f"对比显示失败:\n{str(e)}")
     
     def _show_sobel_comparison(self):
-        if self.current_image is None:
-            messagebox.showwarning("警告", "请先加载图像")
-            return
-        
         try:
+            if self.current_image is None:
+                messagebox.showwarning("警告", "请先加载图像")
+                return
+            
+            valid, error_msg = validate_image(self.current_image, allow_empty=False)
+            if not valid:
+                messagebox.showerror("错误", f"图像无效: {error_msg}")
+                return
+            
+            logger.info("开始显示Sobel参数对比")
+            
             results = self.comparison_viewer.create_param_grid_comparison(
                 self.current_image,
                 method="sobel",
                 param_name="ksize",
                 param_values=[1, 3, 5, 7]
             )
-            self.comparison_viewer.show_comparison(results, figsize=(14, 8), cols=3)
+            success = self.comparison_viewer.show_comparison(results, figsize=(14, 8), cols=3)
+            
+            if not success:
+                messagebox.showinfo("提示", "无GUI环境，无法显示图像。")
+                
         except Exception as e:
-            messagebox.showerror("错误", f"对比显示失败: {str(e)}")
+            logger.error(f"显示Sobel对比时发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            messagebox.showerror("错误", f"对比显示失败:\n{str(e)}")
     
     def _show_about(self):
-        messagebox.showinfo(
-            "关于",
-            "基于OpenCV的图像边缘检测系统\n\n"
-            "版本: 1.0.0\n\n"
-            "支持的算法:\n"
-            "- Canny边缘检测\n"
-            "- Sobel边缘检测\n"
-            "- Laplacian边缘检测\n"
-            "- Prewitt边缘检测\n"
-            "- Roberts边缘检测\n\n"
-            "支持的图像格式: JPG, PNG, BMP"
-        )
+        try:
+            messagebox.showinfo(
+                "关于",
+                "基于OpenCV的图像边缘检测系统\n\n"
+                "版本: 2.0.0\n\n"
+                "支持的算法:\n"
+                "- Canny边缘检测\n"
+                "- Sobel边缘检测\n"
+                "- Laplacian边缘检测\n"
+                "- Prewitt边缘检测\n"
+                "- Roberts边缘检测\n\n"
+                "支持的图像格式: JPG, PNG, BMP\n\n"
+                "特性:\n"
+                "- 完善的输入校验\n"
+                "- 详细的异常处理\n"
+                "- 颜色通道自动检测\n"
+                "- GUI环境兼容性检查"
+            )
+        except Exception as e:
+            logger.error(f"显示关于对话框时发生异常: {type(e).__name__}: {e}")
     
     def run(self):
-        self.root.mainloop()
+        try:
+            logger.info("启动GUI主循环...")
+            self.root.mainloop()
+        except Exception as e:
+            logger.error(f"GUI主循环发生异常: {type(e).__name__}: {e}")
+            logger.error(traceback.format_exc())
+            raise
 
 
 def main():
-    app = EdgeDetectionGUI()
-    app.run()
+    try:
+        app = EdgeDetectionGUI()
+        app.run()
+    except Exception as e:
+        logger.error(f"程序启动失败: {type(e).__name__}: {e}")
+        logger.error(traceback.format_exc())
+        print(f"\n错误: {e}")
+        print("\n请确保在支持图形界面的环境中运行此程序。")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

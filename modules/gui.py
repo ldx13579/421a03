@@ -1,0 +1,609 @@
+import cv2
+import numpy as np
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from PIL import Image, ImageTk
+from typing import Optional, Dict, Any
+import os
+
+from .preprocessing import Preprocessor
+from .edge_detection import EdgeDetector
+from .optimization import EdgeOptimizer
+from .comparison import ComparisonViewer
+from config import DEFAULT_PARAMS, SUPPORTED_FORMATS
+
+class EdgeDetectionGUI:
+    def __init__(self, root: Optional[tk.Tk] = None):
+        if root is None:
+            self.root = tk.Tk()
+        else:
+            self.root = root
+        
+        self.root.title("基于OpenCV的图像边缘检测系统")
+        self.root.geometry("1400x800")
+        self.root.minsize(1200, 700)
+        
+        self.current_image: Optional[np.ndarray] = None
+        self.gray_image: Optional[np.ndarray] = None
+        self.denoised_image: Optional[np.ndarray] = None
+        self.edge_result: Optional[np.ndarray] = None
+        self.optimized_result: Optional[np.ndarray] = None
+        
+        self.preprocessor = Preprocessor(**DEFAULT_PARAMS["preprocessing"])
+        self.edge_detector = EdgeDetector()
+        self.edge_optimizer = EdgeOptimizer()
+        self.comparison_viewer = ComparisonViewer()
+        
+        self.current_algorithm = tk.StringVar(value="canny")
+        self.blur_method = tk.StringVar(value="gaussian")
+        self.show_optimized = tk.BooleanVar(value=False)
+        
+        self._create_menu()
+        self._create_main_layout()
+        self._bind_events()
+    
+    def _create_menu(self):
+        menubar = tk.Menu(self.root)
+        self.root.config(menu=menubar)
+        
+        file_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="文件", menu=file_menu)
+        file_menu.add_command(label="打开图像", command=self._open_image)
+        file_menu.add_separator()
+        file_menu.add_command(label="保存结果", command=self._save_result)
+        file_menu.add_separator()
+        file_menu.add_command(label="退出", command=self.root.quit)
+        
+        help_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="帮助", menu=help_menu)
+        help_menu.add_command(label="关于", command=self._show_about)
+    
+    def _create_main_layout(self):
+        main_frame = ttk.Frame(self.root, padding=10)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        left_panel = ttk.Frame(main_frame, width=350)
+        left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+        left_panel.pack_propagate(False)
+        
+        self._create_control_panel(left_panel)
+        
+        right_panel = ttk.Frame(main_frame)
+        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+        
+        self._create_image_display(right_panel)
+    
+    def _create_control_panel(self, parent):
+        canvas = tk.Canvas(parent, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        scrollable_frame = ttk.Frame(canvas)
+        
+        scrollable_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        
+        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        
+        self._create_file_controls(scrollable_frame)
+        
+        ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+        
+        self._create_preprocessing_controls(scrollable_frame)
+        
+        ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+        
+        self._create_algorithm_controls(scrollable_frame)
+        
+        ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+        
+        self._create_optimization_controls(scrollable_frame)
+        
+        ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+        
+        self._create_comparison_controls(scrollable_frame)
+    
+    def _create_file_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="文件操作", padding=10)
+        frame.pack(fill="x", pady=5)
+        
+        ttk.Button(frame, text="打开图像", command=self._open_image).pack(fill="x", pady=5)
+        ttk.Button(frame, text="保存结果", command=self._save_result).pack(fill="x", pady=5)
+        
+        self.file_label = ttk.Label(frame, text="未加载图像", wraplength=300)
+        self.file_label.pack(fill="x", pady=5)
+    
+    def _create_preprocessing_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="预处理设置", padding=10)
+        frame.pack(fill="x", pady=5)
+        
+        ttk.Label(frame, text="去噪方法:").pack(anchor="w")
+        blur_combo = ttk.Combobox(frame, textvariable=self.blur_method, 
+                                   values=["gaussian", "median", "bilateral"],
+                                   state="readonly", width=20)
+        blur_combo.pack(fill="x", pady=5)
+        blur_combo.bind("<<ComboboxSelected>>", self._on_param_change)
+        
+        ttk.Label(frame, text="卷积核大小:").pack(anchor="w")
+        self.blur_kernel_var = tk.IntVar(value=DEFAULT_PARAMS["preprocessing"]["blur_kernel"])
+        blur_scale = ttk.Scale(frame, from_=1, to=31, variable=self.blur_kernel_var,
+                               orient="horizontal", command=self._on_param_change)
+        blur_scale.pack(fill="x", pady=5)
+        self.blur_kernel_label = ttk.Label(frame, text=f"当前值: {self.blur_kernel_var.get()}")
+        self.blur_kernel_label.pack(anchor="w")
+    
+    def _create_algorithm_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="边缘检测算法", padding=10)
+        frame.pack(fill="x", pady=5)
+        
+        algorithms = [
+            ("Canny", "canny"),
+            ("Sobel", "sobel"),
+            ("Laplacian", "laplacian"),
+            ("Prewitt", "prewitt"),
+            ("Roberts", "roberts")
+        ]
+        
+        for text, value in algorithms:
+            rb = ttk.Radiobutton(frame, text=text, value=value, 
+                                 variable=self.current_algorithm,
+                                 command=self._on_algorithm_change)
+            rb.pack(anchor="w", pady=2)
+        
+        ttk.Separator(frame, orient="horizontal").pack(fill="x", pady=10)
+        
+        self.param_frame = ttk.Frame(frame)
+        self.param_frame.pack(fill="x")
+        
+        self._update_param_controls()
+    
+    def _update_param_controls(self):
+        for widget in self.param_frame.winfo_children():
+            widget.destroy()
+        
+        algorithm = self.current_algorithm.get()
+        
+        if algorithm == "canny":
+            self._create_canny_controls()
+        elif algorithm == "sobel":
+            self._create_sobel_controls()
+        elif algorithm == "laplacian":
+            self._create_laplacian_controls()
+    
+    def _create_canny_controls(self):
+        ttk.Label(self.param_frame, text="低阈值 (Threshold1):").pack(anchor="w")
+        self.canny_th1_var = tk.IntVar(value=DEFAULT_PARAMS["canny"]["threshold1"])
+        scale1 = ttk.Scale(self.param_frame, from_=0, to=255, variable=self.canny_th1_var,
+                           orient="horizontal", command=self._on_param_change)
+        scale1.pack(fill="x", pady=2)
+        self.canny_th1_label = ttk.Label(self.param_frame, text=f"当前值: {self.canny_th1_var.get()}")
+        self.canny_th1_label.pack(anchor="w")
+        
+        ttk.Label(self.param_frame, text="高阈值 (Threshold2):").pack(anchor="w", pady=(10, 0))
+        self.canny_th2_var = tk.IntVar(value=DEFAULT_PARAMS["canny"]["threshold2"])
+        scale2 = ttk.Scale(self.param_frame, from_=0, to=255, variable=self.canny_th2_var,
+                           orient="horizontal", command=self._on_param_change)
+        scale2.pack(fill="x", pady=2)
+        self.canny_th2_label = ttk.Label(self.param_frame, text=f"当前值: {self.canny_th2_var.get()}")
+        self.canny_th2_label.pack(anchor="w")
+        
+        ttk.Label(self.param_frame, text="孔径大小:").pack(anchor="w", pady=(10, 0))
+        self.canny_aperture_var = tk.IntVar(value=DEFAULT_PARAMS["canny"]["apertureSize"])
+        aperture_combo = ttk.Combobox(self.param_frame, textvariable=self.canny_aperture_var,
+                                      values=[3, 5, 7], state="readonly", width=10)
+        aperture_combo.pack(anchor="w", pady=2)
+        aperture_combo.bind("<<ComboboxSelected>>", self._on_param_change)
+    
+    def _create_sobel_controls(self):
+        ttk.Label(self.param_frame, text="卷积核大小:").pack(anchor="w")
+        self.sobel_ksize_var = tk.IntVar(value=DEFAULT_PARAMS["sobel"]["ksize"])
+        ksize_combo = ttk.Combobox(self.param_frame, textvariable=self.sobel_ksize_var,
+                                   values=[1, 3, 5, 7], state="readonly", width=10)
+        ksize_combo.pack(anchor="w", pady=2)
+        ksize_combo.bind("<<ComboboxSelected>>", self._on_param_change)
+        
+        ttk.Label(self.param_frame, text="X方向导数:").pack(anchor="w", pady=(10, 0))
+        self.sobel_dx_var = tk.IntVar(value=DEFAULT_PARAMS["sobel"]["dx"])
+        dx_combo = ttk.Combobox(self.param_frame, textvariable=self.sobel_dx_var,
+                                values=[0, 1, 2], state="readonly", width=10)
+        dx_combo.pack(anchor="w", pady=2)
+        dx_combo.bind("<<ComboboxSelected>>", self._on_param_change)
+        
+        ttk.Label(self.param_frame, text="Y方向导数:").pack(anchor="w", pady=(10, 0))
+        self.sobel_dy_var = tk.IntVar(value=DEFAULT_PARAMS["sobel"]["dy"])
+        dy_combo = ttk.Combobox(self.param_frame, textvariable=self.sobel_dy_var,
+                                values=[0, 1, 2], state="readonly", width=10)
+        dy_combo.pack(anchor="w", pady=2)
+        dy_combo.bind("<<ComboboxSelected>>", self._on_param_change)
+    
+    def _create_laplacian_controls(self):
+        ttk.Label(self.param_frame, text="卷积核大小:").pack(anchor="w")
+        self.lap_ksize_var = tk.IntVar(value=DEFAULT_PARAMS["laplacian"]["ksize"])
+        ksize_combo = ttk.Combobox(self.param_frame, textvariable=self.lap_ksize_var,
+                                   values=[1, 3, 5, 7], state="readonly", width=10)
+        ksize_combo.pack(anchor="w", pady=2)
+        ksize_combo.bind("<<ComboboxSelected>>", self._on_param_change)
+    
+    def _create_optimization_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="边缘优化", padding=10)
+        frame.pack(fill="x", pady=5)
+        
+        cb = ttk.Checkbutton(frame, text="启用边缘优化", variable=self.show_optimized,
+                            command=self._on_param_change)
+        cb.pack(anchor="w")
+        
+        ttk.Label(frame, text="形态学核大小:").pack(anchor="w", pady=(10, 0))
+        self.opt_kernel_var = tk.IntVar(value=DEFAULT_PARAMS["optimization"]["morph_kernel_size"])
+        scale = ttk.Scale(frame, from_=1, to=15, variable=self.opt_kernel_var,
+                         orient="horizontal", command=self._on_param_change)
+        scale.pack(fill="x", pady=2)
+        self.opt_kernel_label = ttk.Label(frame, text=f"当前值: {self.opt_kernel_var.get()}")
+        self.opt_kernel_label.pack(anchor="w")
+        
+        ttk.Label(frame, text="最小噪声区域:").pack(anchor="w", pady=(10, 0))
+        self.opt_min_area_var = tk.IntVar(value=10)
+        scale2 = ttk.Scale(frame, from_=1, to=100, variable=self.opt_min_area_var,
+                          orient="horizontal", command=self._on_param_change)
+        scale2.pack(fill="x", pady=2)
+        self.opt_min_area_label = ttk.Label(frame, text=f"当前值: {self.opt_min_area_var.get()}")
+        self.opt_min_area_label.pack(anchor="w")
+    
+    def _create_comparison_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="多算法对比", padding=10)
+        frame.pack(fill="x", pady=5)
+        
+        ttk.Button(frame, text="显示所有算法对比", command=self._show_all_comparison).pack(fill="x", pady=5)
+        
+        ttk.Label(frame, text="同算法不同参数对比:").pack(anchor="w", pady=(10, 0))
+        
+        ttk.Button(frame, text="Canny阈值对比", command=self._show_canny_comparison).pack(fill="x", pady=2)
+        ttk.Button(frame, text="Sobel核大小对比", command=self._show_sobel_comparison).pack(fill="x", pady=2)
+    
+    def _create_image_display(self, parent):
+        notebook = ttk.Notebook(parent)
+        notebook.pack(fill=tk.BOTH, expand=True)
+        
+        single_frame = ttk.Frame(notebook)
+        notebook.add(single_frame, text="单图显示")
+        
+        self._create_single_view(single_frame)
+        
+        compare_frame = ttk.Frame(notebook)
+        notebook.add(compare_frame, text="对比显示")
+        
+        self._create_compare_view(compare_frame)
+    
+    def _create_single_view(self, parent):
+        self.single_canvas = tk.Canvas(parent, bg="#2b2b2b", highlightthickness=0)
+        self.single_canvas.pack(fill=tk.BOTH, expand=True)
+        
+        self.single_image_ref: Optional[ImageTk.PhotoImage] = None
+        
+        self.single_canvas.bind("<Configure>", self._on_canvas_resize)
+    
+    def _create_compare_view(self, parent):
+        paned = ttk.PanedWindow(parent, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True)
+        
+        left_frame = ttk.Frame(paned)
+        right_frame = ttk.Frame(paned)
+        
+        paned.add(left_frame, weight=1)
+        paned.add(right_frame, weight=1)
+        
+        ttk.Label(left_frame, text="原始图像", font=("Arial", 10, "bold")).pack()
+        self.original_canvas = tk.Canvas(left_frame, bg="#2b2b2b", highlightthickness=0)
+        self.original_canvas.pack(fill=tk.BOTH, expand=True)
+        self.original_image_ref: Optional[ImageTk.PhotoImage] = None
+        
+        ttk.Label(right_frame, text="边缘检测结果", font=("Arial", 10, "bold")).pack()
+        self.result_canvas = tk.Canvas(right_frame, bg="#2b2b2b", highlightthickness=0)
+        self.result_canvas.pack(fill=tk.BOTH, expand=True)
+        self.result_image_ref: Optional[ImageTk.PhotoImage] = None
+        
+        self.original_canvas.bind("<Configure>", self._on_compare_canvas_resize)
+        self.result_canvas.bind("<Configure>", self._on_compare_canvas_resize)
+    
+    def _bind_events(self):
+        self.root.bind("<Control-o>", lambda e: self._open_image())
+        self.root.bind("<Control-s>", lambda e: self._save_result())
+    
+    def _open_image(self):
+        filetypes = [
+            ("图像文件", "*.jpg *.jpeg *.png *.bmp"),
+            ("JPEG文件", "*.jpg *.jpeg"),
+            ("PNG文件", "*.png"),
+            ("BMP文件", "*.bmp"),
+            ("所有文件", "*.*")
+        ]
+        
+        filepath = filedialog.askopenfilename(
+            title="选择图像文件",
+            filetypes=filetypes
+        )
+        
+        if filepath:
+            ext = os.path.splitext(filepath)[1].lower()
+            if ext not in SUPPORTED_FORMATS:
+                messagebox.showerror("错误", f"不支持的图像格式: {ext}\n支持的格式: {', '.join(SUPPORTED_FORMATS)}")
+                return
+            
+            self.current_image = self.preprocessor.read_image(filepath)
+            
+            if self.current_image is not None:
+                self.file_label.config(text=os.path.basename(filepath))
+                self._process_image()
+                self._update_display()
+            else:
+                messagebox.showerror("错误", "无法读取图像文件")
+    
+    def _save_result(self):
+        if self.edge_result is None:
+            messagebox.showwarning("警告", "没有可保存的边缘检测结果")
+            return
+        
+        filetypes = [
+            ("PNG文件", "*.png"),
+            ("JPEG文件", "*.jpg *.jpeg"),
+            ("BMP文件", "*.bmp")
+        ]
+        
+        filepath = filedialog.asksaveasfilename(
+            title="保存结果",
+            defaultextension=".png",
+            filetypes=filetypes
+        )
+        
+        if filepath:
+            result_to_save = self.optimized_result if self.show_optimized.get() else self.edge_result
+            if result_to_save is not None:
+                cv2.imwrite(filepath, result_to_save)
+                messagebox.showinfo("成功", f"结果已保存到:\n{filepath}")
+    
+    def _process_image(self):
+        if self.current_image is None:
+            return
+        
+        blur_kernel = self.blur_kernel_var.get()
+        if blur_kernel % 2 == 0:
+            blur_kernel += 1
+        
+        blur_method = self.blur_method.get()
+        self.gray_image, self.denoised_image = self.preprocessor.preprocess(
+            self.current_image,
+            blur_method=blur_method,
+            kernel_size=blur_kernel
+        )
+        
+        self._detect_edges()
+    
+    def _detect_edges(self):
+        if self.denoised_image is None:
+            return
+        
+        algorithm = self.current_algorithm.get()
+        params = {}
+        
+        if algorithm == "canny":
+            params = {
+                "threshold1": self.canny_th1_var.get(),
+                "threshold2": self.canny_th2_var.get(),
+                "apertureSize": self.canny_aperture_var.get()
+            }
+        elif algorithm == "sobel":
+            params = {
+                "ksize": self.sobel_ksize_var.get(),
+                "dx": self.sobel_dx_var.get(),
+                "dy": self.sobel_dy_var.get()
+            }
+        elif algorithm == "laplacian":
+            params = {
+                "ksize": self.lap_ksize_var.get()
+            }
+        
+        try:
+            self.edge_result = self.edge_detector.detect(
+                self.denoised_image,
+                method=algorithm,
+                **params
+            )
+            
+            if self.show_optimized.get():
+                self._optimize_edges()
+        except Exception as e:
+            messagebox.showerror("错误", f"边缘检测失败: {str(e)}")
+    
+    def _optimize_edges(self):
+        if self.edge_result is None:
+            return
+        
+        try:
+            self.optimized_result = self.edge_optimizer.optimize(
+                self.edge_result,
+                remove_noise=True,
+                connect_breaks=True,
+                thin_edges=False,
+                min_noise_area=self.opt_min_area_var.get(),
+                connect_kernel=self.opt_kernel_var.get()
+            )
+        except Exception as e:
+            messagebox.showerror("错误", f"边缘优化失败: {str(e)}")
+    
+    def _update_display(self):
+        self._update_single_view()
+        self._update_compare_view()
+    
+    def _update_single_view(self):
+        if self.current_image is None:
+            return
+        
+        if self.show_optimized.get() and self.optimized_result is not None:
+            display_image = self.optimized_result
+        elif self.edge_result is not None:
+            display_image = self.edge_result
+        else:
+            display_image = self.current_image
+        
+        self._display_image_on_canvas(display_image, self.single_canvas, "single")
+    
+    def _update_compare_view(self):
+        if self.current_image is None:
+            return
+        
+        self._display_image_on_canvas(self.current_image, self.original_canvas, "original")
+        
+        if self.show_optimized.get() and self.optimized_result is not None:
+            result_image = self.optimized_result
+        elif self.edge_result is not None:
+            result_image = self.edge_result
+        else:
+            result_image = self.gray_image
+        
+        if result_image is not None:
+            self._display_image_on_canvas(result_image, self.result_canvas, "result")
+    
+    def _display_image_on_canvas(self, image: np.ndarray, canvas: tk.Canvas, canvas_type: str):
+        if image is None:
+            return
+        
+        canvas_width = canvas.winfo_width()
+        canvas_height = canvas.winfo_height()
+        
+        if canvas_width < 10 or canvas_height < 10:
+            return
+        
+        if len(image.shape) == 3:
+            image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        else:
+            image_rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+        
+        h, w = image_rgb.shape[:2]
+        scale = min(canvas_width / w, canvas_height / h) * 0.95
+        new_w = int(w * scale)
+        new_h = int(h * scale)
+        
+        if new_w < 1 or new_h < 1:
+            return
+        
+        resized = cv2.resize(image_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        
+        pil_image = Image.fromarray(resized)
+        photo = ImageTk.PhotoImage(pil_image)
+        
+        if canvas_type == "single":
+            self.single_image_ref = photo
+        elif canvas_type == "original":
+            self.original_image_ref = photo
+        elif canvas_type == "result":
+            self.result_image_ref = photo
+        
+        canvas.delete("all")
+        canvas.create_image(
+            canvas_width // 2,
+            canvas_height // 2,
+            anchor="center",
+            image=photo
+        )
+    
+    def _on_param_change(self, *args):
+        if hasattr(self, 'blur_kernel_label'):
+            self.blur_kernel_label.config(text=f"当前值: {self.blur_kernel_var.get()}")
+        if hasattr(self, 'canny_th1_label'):
+            self.canny_th1_label.config(text=f"当前值: {self.canny_th1_var.get()}")
+        if hasattr(self, 'canny_th2_label'):
+            self.canny_th2_label.config(text=f"当前值: {self.canny_th2_var.get()}")
+        if hasattr(self, 'opt_kernel_label'):
+            self.opt_kernel_label.config(text=f"当前值: {self.opt_kernel_var.get()}")
+        if hasattr(self, 'opt_min_area_label'):
+            self.opt_min_area_label.config(text=f"当前值: {self.opt_min_area_var.get()}")
+        
+        if self.current_image is not None:
+            self._process_image()
+            self._update_display()
+    
+    def _on_algorithm_change(self):
+        self._update_param_controls()
+        if self.current_image is not None:
+            self._process_image()
+            self._update_display()
+    
+    def _on_canvas_resize(self, event):
+        if self.current_image is not None:
+            self._update_single_view()
+    
+    def _on_compare_canvas_resize(self, event):
+        if self.current_image is not None:
+            self._update_compare_view()
+    
+    def _show_all_comparison(self):
+        if self.current_image is None:
+            messagebox.showwarning("警告", "请先加载图像")
+            return
+        
+        try:
+            results = self.comparison_viewer.compare_all_methods(self.current_image)
+            self.comparison_viewer.show_comparison(results, figsize=(16, 10), cols=3)
+        except Exception as e:
+            messagebox.showerror("错误", f"对比显示失败: {str(e)}")
+    
+    def _show_canny_comparison(self):
+        if self.current_image is None:
+            messagebox.showwarning("警告", "请先加载图像")
+            return
+        
+        try:
+            results = self.comparison_viewer.create_param_grid_comparison(
+                self.current_image,
+                method="canny",
+                param_name="threshold1",
+                param_values=[30, 50, 100, 150]
+            )
+            self.comparison_viewer.show_comparison(results, figsize=(14, 8), cols=3)
+        except Exception as e:
+            messagebox.showerror("错误", f"对比显示失败: {str(e)}")
+    
+    def _show_sobel_comparison(self):
+        if self.current_image is None:
+            messagebox.showwarning("警告", "请先加载图像")
+            return
+        
+        try:
+            results = self.comparison_viewer.create_param_grid_comparison(
+                self.current_image,
+                method="sobel",
+                param_name="ksize",
+                param_values=[1, 3, 5, 7]
+            )
+            self.comparison_viewer.show_comparison(results, figsize=(14, 8), cols=3)
+        except Exception as e:
+            messagebox.showerror("错误", f"对比显示失败: {str(e)}")
+    
+    def _show_about(self):
+        messagebox.showinfo(
+            "关于",
+            "基于OpenCV的图像边缘检测系统\n\n"
+            "版本: 1.0.0\n\n"
+            "支持的算法:\n"
+            "- Canny边缘检测\n"
+            "- Sobel边缘检测\n"
+            "- Laplacian边缘检测\n"
+            "- Prewitt边缘检测\n"
+            "- Roberts边缘检测\n\n"
+            "支持的图像格式: JPG, PNG, BMP"
+        )
+    
+    def run(self):
+        self.root.mainloop()
+
+
+def main():
+    app = EdgeDetectionGUI()
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

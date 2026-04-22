@@ -3,10 +3,13 @@ import numpy as np
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable, Tuple
 import os
 import sys
 import traceback
+import threading
+import queue
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import (
@@ -19,6 +22,165 @@ from .preprocessing import Preprocessor
 from .edge_detection import EdgeDetector
 from .optimization import EdgeOptimizer
 from .comparison import ComparisonViewer
+
+
+class SmartTaskManager:
+    """
+    智能任务管理器 - 解决以下问题：
+    1. 防抖延迟，只在用户停止操作后提交任务
+    2. 任务ID追踪，只处理最新任务的结果
+    3. 旧任务结果被忽略，不会更新UI
+    """
+    
+    DEBOUNCE_DELAY_MS = 300
+    
+    def __init__(self, root: tk.Tk, worker_func: Callable, result_callback: Callable):
+        """
+        Args:
+            root: Tkinter根窗口
+            worker_func: 后台执行的函数 (func(*args, **kwargs) -> result)
+            result_callback: 结果回调函数 (callback(task_id, result) -> None)
+        """
+        self._root = root
+        self._worker_func = worker_func
+        self._result_callback = result_callback
+        
+        self._lock = threading.Lock()
+        self._debounce_job_id = None
+        self._latest_task_id = 0
+        self._completed_task_id = 0
+        
+        self._worker_thread: Optional[threading.Thread] = None
+        self._worker_running = False
+        self._has_pending_task = False
+        self._pending_args = ()
+        self._pending_kwargs = {}
+        
+        self._result_queue = queue.Queue()
+        self._check_result_job_id: Optional[str] = None
+        
+        self._start_result_checker()
+    
+    def _start_result_checker(self):
+        """启动结果检查定时器"""
+        def check_results():
+            while True:
+                try:
+                    task_id, result = self._result_queue.get_nowait()
+                    with self._lock:
+                        if task_id == self._latest_task_id:
+                            self._completed_task_id = task_id
+                            self._root.after(0, lambda: self._result_callback(task_id, result))
+                        else:
+                            logger.debug(f"任务 {task_id} 已过时，忽略结果 (最新任务: {self._latest_task_id})")
+                except queue.Empty:
+                    break
+            
+            self._check_result_job_id = self._root.after(50, check_results)
+        
+        check_results()
+    
+    def submit(self, *args, **kwargs):
+        """
+        提交任务（带防抖）
+        连续快速调用会被合并，只执行最后一次
+        """
+        with self._lock:
+            if self._debounce_job_id is not None:
+                try:
+                    self._root.after_cancel(self._debounce_job_id)
+                except Exception:
+                    pass
+                self._debounce_job_id = None
+            
+            self._pending_args = args
+            self._pending_kwargs = kwargs
+            self._has_pending_task = True
+            
+            def delayed_submit():
+                with self._lock:
+                    self._debounce_job_id = None
+                    if self._has_pending_task:
+                        self._latest_task_id += 1
+                        task_id = self._latest_task_id
+                        args_to_use = self._pending_args
+                        kwargs_to_use = self._pending_kwargs
+                        self._has_pending_task = False
+                
+                logger.debug(f"提交任务: task_id={task_id}")
+                self._execute_task(task_id, args_to_use, kwargs_to_use)
+            
+            self._debounce_job_id = self._root.after(self.DEBOUNCE_DELAY_MS, delayed_submit)
+    
+    def submit_immediate(self, *args, **kwargs):
+        """
+        立即提交任务（不带防抖）
+        用于打开图像等需要立即执行的操作
+        """
+        with self._lock:
+            self._latest_task_id += 1
+            task_id = self._latest_task_id
+            
+            if self._debounce_job_id is not None:
+                try:
+                    self._root.after_cancel(self._debounce_job_id)
+                except Exception:
+                    pass
+                self._debounce_job_id = None
+            self._has_pending_task = False
+        
+        logger.debug(f"立即提交任务: task_id={task_id}")
+        self._execute_task(task_id, args, kwargs)
+    
+    def _execute_task(self, task_id: int, args, kwargs):
+        """在后台线程执行任务"""
+        
+        def task_wrapper():
+            try:
+                start_time = time.time()
+                logger.debug(f"开始执行任务: task_id={task_id}")
+                
+                result = self._worker_func(*args, **kwargs)
+                
+                elapsed = time.time() - start_time
+                logger.debug(f"任务执行完成: task_id={task_id}, 耗时={elapsed:.3f}秒")
+                
+                self._result_queue.put((task_id, result))
+                
+            except Exception as e:
+                logger.error(f"任务执行失败: task_id={task_id}, error={e}")
+                logger.error(traceback.format_exc())
+                self._result_queue.put((task_id, Exception(str(e))))
+        
+        thread = threading.Thread(target=task_wrapper, daemon=True)
+        thread.start()
+    
+    def is_latest_task(self, task_id: int) -> bool:
+        """检查任务是否仍是最新的"""
+        with self._lock:
+            return task_id == self._latest_task_id
+    
+    def get_latest_task_id(self) -> int:
+        """获取最新任务ID"""
+        with self._lock:
+            return self._latest_task_id
+    
+    def stop(self):
+        """停止任务管理器"""
+        with self._lock:
+            if self._debounce_job_id is not None:
+                try:
+                    self._root.after_cancel(self._debounce_job_id)
+                except Exception:
+                    pass
+                self._debounce_job_id = None
+            
+            if self._check_result_job_id is not None:
+                try:
+                    self._root.after_cancel(self._check_result_job_id)
+                except Exception:
+                    pass
+                self._check_result_job_id = None
 
 
 class EdgeDetectionGUI:
@@ -46,6 +208,8 @@ class EdgeDetectionGUI:
             self.edge_result: Optional[np.ndarray] = None
             self.optimized_result: Optional[np.ndarray] = None
             
+            self._task_manager: Optional[SmartTaskManager] = None
+            
             self.preprocessor = Preprocessor(**DEFAULT_PARAMS["preprocessing"])
             self.edge_detector = EdgeDetector()
             self.edge_optimizer = EdgeOptimizer()
@@ -59,6 +223,12 @@ class EdgeDetectionGUI:
             self._create_main_layout()
             self._bind_events()
             
+            self._task_manager = SmartTaskManager(
+                self.root,
+                self._process_image_worker,
+                self._on_processing
+            )
+            
             logger.info("EdgeDetectionGUI初始化完成")
             
         except Exception as e:
@@ -66,167 +236,12 @@ class EdgeDetectionGUI:
             logger.error(traceback.format_exc())
             raise
     
-    def _create_menu(self):
-        try:
-            menubar = tk.Menu(self.root)
-            self.root.config(menu=menubar)
-            
-            file_menu = tk.Menu(menubar, tearoff=0)
-            menubar.add_cascade(label="文件", menu=file_menu)
-            file_menu.add_command(label="打开图像", command=self._open_image)
-            file_menu.add_separator()
-            file_menu.add_command(label="保存结果", command=self._save_result)
-            file_menu.add_separator()
-            file_menu.add_command(label="退出", command=self.root.quit)
-            
-            help_menu = tk.Menu(menubar, tearoff=0)
-            menubar.add_cascade(label="帮助", menu=help_menu)
-            help_menu.add_command(label="关于", command=self._show_about)
-            
-            logger.debug("菜单创建完成")
-        except Exception as e:
-            logger.error(f"创建菜单时发生异常: {type(e).__name__}: {e}")
-    
-    def _create_main_layout(self):
-        try:
-            main_frame = ttk.Frame(self.root, padding=10)
-            main_frame.pack(fill=tk.BOTH, expand=True)
-            
-            left_panel = ttk.Frame(main_frame, width=350)
-            left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
-            left_panel.pack_propagate(False)
-            
-            self._create_control_panel(left_panel)
-            
-            right_panel = ttk.Frame(main_frame)
-            right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
-            
-            self._create_image_display(right_panel)
-            
-            logger.debug("主布局创建完成")
-        except Exception as e:
-            logger.error(f"创建主布局时发生异常: {type(e).__name__}: {e}")
-            raise
-    
-    def _create_control_panel(self, parent):
-        try:
-            canvas = tk.Canvas(parent, highlightthickness=0)
-            scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-            scrollable_frame = ttk.Frame(canvas)
-            
-            scrollable_frame.bind(
-                "<Configure>",
-                lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-            )
-            
-            canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-            canvas.configure(yscrollcommand=scrollbar.set)
-            
-            canvas.pack(side="left", fill="both", expand=True)
-            scrollbar.pack(side="right", fill="y")
-            
-            self._create_file_controls(scrollable_frame)
-            
-            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
-            
-            self._create_preprocessing_controls(scrollable_frame)
-            
-            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
-            
-            self._create_algorithm_controls(scrollable_frame)
-            
-            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
-            
-            self._create_optimization_controls(scrollable_frame)
-            
-            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
-            
-            self._create_comparison_controls(scrollable_frame)
-            
-            logger.debug("控制面板创建完成")
-        except Exception as e:
-            logger.error(f"创建控制面板时发生异常: {type(e).__name__}: {e}")
-            raise
-    
-    def _create_file_controls(self, parent):
-        frame = ttk.LabelFrame(parent, text="文件操作", padding=10)
-        frame.pack(fill="x", pady=5)
-        
-        ttk.Button(frame, text="打开图像", command=self._open_image).pack(fill="x", pady=5)
-        ttk.Button(frame, text="保存结果", command=self._save_result).pack(fill="x", pady=5)
-        
-        self.file_label = ttk.Label(frame, text="未加载图像", wraplength=300)
-        self.file_label.pack(fill="x", pady=5)
-    
-    def _create_preprocessing_controls(self, parent):
-        frame = ttk.LabelFrame(parent, text="预处理设置", padding=10)
-        frame.pack(fill="x", pady=5)
-        
-        ttk.Label(frame, text="去噪方法:").pack(anchor="w")
-        blur_combo = ttk.Combobox(frame, textvariable=self.blur_method, 
-                                   values=["gaussian", "median", "bilateral"],
-                                   state="readonly", width=20)
-        blur_combo.pack(fill="x", pady=5)
-        blur_combo.bind("<<ComboboxSelected>>", self._on_param_change)
-        
-        ttk.Label(frame, text="卷积核大小:").pack(anchor="w")
-        self.blur_kernel_var = tk.IntVar(value=DEFAULT_PARAMS["preprocessing"]["blur_kernel"])
-        blur_scale = ttk.Scale(frame, from_=1, to=31, variable=self.blur_kernel_var,
-                               orient="horizontal", command=self._on_param_change)
-        blur_scale.pack(fill="x", pady=5)
-        self.blur_kernel_label = ttk.Label(frame, text=f"当前值: {self.blur_kernel_var.get()}")
-        self.blur_kernel_label.pack(anchor="w")
-    
-    def _create_algorithm_controls(self, parent):
-        frame = ttk.LabelFrame(parent, text="边缘检测算法", padding=10)
-        frame.pack(fill="x", pady=5)
-        
-        algorithms = [
-            ("Canny", "canny"),
-            ("Sobel", "sobel"),
-            ("Laplacian", "laplacian"),
-            ("Prewitt", "prewitt"),
-            ("Roberts", "roberts")
-        ]
-        
-        for text, value in algorithms:
-            rb = ttk.Radiobutton(frame, text=text, value=value, 
-                                 variable=self.current_algorithm,
-                                 command=self._on_algorithm_change)
-            rb.pack(anchor="w", pady=2)
-        
-        ttk.Separator(frame, orient="horizontal").pack(fill="x", pady=10)
-        
-        self.param_frame = ttk.Frame(frame)
-        self.param_frame.pack(fill="x")
-        
-        self._update_param_controls()
-    
-    def _update_param_controls(self):
-        try:
-            for widget in self.param_frame.winfo_children():
-                widget.destroy()
-            
-            algorithm = self.current_algorithm.get()
-            
-            if algorithm == "canny":
-                self._create_canny_controls()
-            elif algorithm == "sobel":
-                self._create_sobel_controls()
-            elif algorithm == "laplacian":
-                self._create_laplacian_controls()
-        except Exception as e:
-            logger.error(f"更新参数控件时发生异常: {type(e).__name__}: {e}")
-    
-    def _create_canny_controls(self):
-        ttk.Label(self.param_frame, text="低阈值 (Threshold1):").pack(anchor="w")
-        self.canny_th1_var = tk.IntVar(value=DEFAULT_PARAMS["canny"]["threshold1"])
-        scale1 = ttk.Scale(self.param_frame, from_=0, to=255, variable=self.canny_th1_var,
-                           orient="horizontal", command=self._on_param_change)
-        scale1.pack(fill="x", pady=2)
-        self.canny_th1_label = ttk.Label(self.param_frame, text=f"当前值: {self.canny_th1_var.get()}")
-        self.canny_th1_label.pack(anchor="w")
-        
+    def _process_image_worker(self, 
+                               image: np.ndarray,
+                               blur_kernel: int,
+                               blur_method: str,
+                               algorithm: str,
+                               params: Dict
         ttk.Label(self.param_frame, text="高阈值 (Threshold2):").pack(anchor="w", pady=(10, 0))
         self.canny_th2_var = tk.IntVar(value=DEFAULT_PARAMS["canny"]["threshold2"])
         scale2 = ttk.Scale(self.param_frame, from_=0, to=255, variable=self.canny_th2_var,

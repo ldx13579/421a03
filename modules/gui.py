@@ -10,6 +10,12 @@ import traceback
 import threading
 import queue
 import time
+from concurrent.futures import Future
+
+
+class TaskCancelledException(Exception):
+    """任务被取消时抛出的异常"""
+    pass
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import (
@@ -24,21 +30,25 @@ from .optimization import EdgeOptimizer
 from .comparison import ComparisonViewer
 
 
-class SmartTaskManager:
+class CancellableTaskManager:
     """
-    智能任务管理器 - 解决以下问题：
+    可取消的智能任务管理器 - 解决以下问题：
     1. 防抖延迟，只在用户停止操作后提交任务
-    2. 任务ID追踪，只处理最新任务的结果
-    3. 旧任务结果被忽略，不会更新UI
+    2. 单一工作线程，避免线程数无限增长
+    3. 真正的任务取消机制：新任务提交时立即取消旧任务
+    4. 任务执行期间可检查取消状态，提前退出
+    5. 只保留最新任务，旧任务结果自动丢弃
     """
     
-    DEBOUNCE_DELAY_MS = 300
+    DEBOUNCE_DELAY_MS = 200
+    MAX_WORKERS = 1
     
     def __init__(self, root: tk.Tk, worker_func: Callable, result_callback: Callable):
         """
         Args:
             root: Tkinter根窗口
-            worker_func: 后台执行的函数 (func(*args, **kwargs) -> result)
+            worker_func: 后台执行的函数 (func(is_cancelled, *args, **kwargs) -> result)
+                         第一个参数是检查取消状态的回调函数
             result_callback: 结果回调函数 (callback(task_id, result) -> None)
         """
         self._root = root
@@ -46,33 +56,129 @@ class SmartTaskManager:
         self._result_callback = result_callback
         
         self._lock = threading.Lock()
-        self._debounce_job_id = None
+        
+        self._debounce_job_id: Optional[str] = None
         self._latest_task_id = 0
-        self._completed_task_id = 0
+        self._executing_task_id: Optional[int] = None
         
         self._worker_thread: Optional[threading.Thread] = None
         self._worker_running = False
-        self._has_pending_task = False
-        self._pending_args = ()
-        self._pending_kwargs = {}
+        self._new_task_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._cancel_event = threading.Event()
+        
+        self._pending_args: Tuple = ()
+        self._pending_kwargs: Dict = {}
         
         self._result_queue = queue.Queue()
         self._check_result_job_id: Optional[str] = None
         
+        self._start_worker_loop()
         self._start_result_checker()
+        
+        logger.info(f"CancellableTaskManager 初始化完成，工作线程数限制: {self.MAX_WORKERS}")
+    
+    def _is_cancelled(self, task_id: int) -> bool:
+        """
+        检查指定任务是否已被取消
+        工作函数可以通过回调调用此方法
+        """
+        with self._lock:
+            if task_id != self._latest_task_id:
+                return True
+            if self._cancel_event.is_set():
+                return True
+            return False
+    
+    def _start_worker_loop(self):
+        """启动单一工作线程循环"""
+        
+        def worker_loop():
+            logger.debug("工作线程已启动")
+            self._worker_running = True
+            
+            while not self._stop_event.is_set():
+                try:
+                    self._new_task_event.wait(timeout=0.1)
+                    
+                    if self._stop_event.is_set():
+                        break
+                    
+                    if not self._new_task_event.is_set():
+                        continue
+                    
+                    self._new_task_event.clear()
+                    
+                    with self._lock:
+                        task_id = self._executing_task_id
+                        args = self._pending_args
+                        kwargs = self._pending_kwargs
+                        self._cancel_event.clear()
+                    
+                    if task_id is None:
+                        continue
+                    
+                    try:
+                        start_time = time.time()
+                        logger.debug(f"工作线程开始执行任务: task_id={task_id}")
+                        
+                        is_cancelled_callback = lambda: self._is_cancelled(task_id)
+                        
+                        result = self._worker_func(is_cancelled_callback, *args, **kwargs)
+                        
+                        elapsed = time.time() - start_time
+                        logger.debug(f"工作线程完成任务: task_id={task_id}, 耗时={elapsed:.3f}秒")
+                        
+                        with self._lock:
+                            is_latest = (task_id == self._latest_task_id)
+                            is_cancelled = self._cancel_event.is_set()
+                        
+                        if is_latest and not is_cancelled:
+                            logger.debug(f"任务 {task_id} 是最新任务，提交结果")
+                            self._result_queue.put((task_id, result))
+                        else:
+                            logger.debug(f"任务 {task_id} 已过时或被取消，丢弃结果 (最新任务: {self._latest_task_id})")
+                            
+                    except TaskCancelledException:
+                        logger.debug(f"任务 {task_id} 被主动取消，提前退出")
+                        
+                    except Exception as e:
+                        logger.error(f"工作线程执行任务失败: task_id={task_id}, error={e}")
+                        logger.error(traceback.format_exc())
+                        
+                        with self._lock:
+                            is_latest = (task_id == self._latest_task_id)
+                        
+                        if is_latest:
+                            self._result_queue.put((task_id, Exception(str(e))))
+                        
+                except Exception as e:
+                    logger.error(f"工作线程循环异常: {e}")
+                    logger.error(traceback.format_exc())
+            
+            self._worker_running = False
+            logger.debug("工作线程已停止")
+        
+        self._worker_thread = threading.Thread(target=worker_loop, daemon=True)
+        self._worker_thread.start()
     
     def _start_result_checker(self):
         """启动结果检查定时器"""
+        
         def check_results():
             while True:
                 try:
                     task_id, result = self._result_queue.get_nowait()
+                    
                     with self._lock:
-                        if task_id == self._latest_task_id:
-                            self._completed_task_id = task_id
-                            self._root.after(0, lambda: self._result_callback(task_id, result))
-                        else:
-                            logger.debug(f"任务 {task_id} 已过时，忽略结果 (最新任务: {self._latest_task_id})")
+                        is_latest = (task_id == self._latest_task_id)
+                    
+                    if is_latest:
+                        logger.debug(f"处理最新任务结果: task_id={task_id}")
+                        self._root.after(0, lambda: self._result_callback(task_id, result))
+                    else:
+                        logger.debug(f"忽略过时任务结果: task_id={task_id}")
+                        
                 except queue.Empty:
                     break
             
@@ -80,10 +186,45 @@ class SmartTaskManager:
         
         check_results()
     
+    def _cancel_current_task(self):
+        """
+        取消当前正在执行的任务
+        1. 设置取消事件
+        2. 工作函数在检查点会检测到并抛出 TaskCancelledException
+        """
+        with self._lock:
+            if self._executing_task_id is not None:
+                logger.debug(f"取消当前任务: task_id={self._executing_task_id}")
+                self._cancel_event.set()
+    
+    def _submit_to_worker(self, task_id: int, args: Tuple, kwargs: Dict):
+        """
+        将任务提交给工作线程
+        关键改进：
+        1. 先取消当前正在执行的任务
+        2. 更新最新任务ID
+        3. 通知工作线程有新任务
+        """
+        self._cancel_current_task()
+        
+        with self._lock:
+            self._executing_task_id = task_id
+            self._pending_args = args
+            self._pending_kwargs = kwargs
+            self._latest_task_id = task_id
+            self._cancel_event.clear()
+        
+        logger.debug(f"任务 {task_id} 已提交到工作线程，通知工作线程...")
+        self._new_task_event.set()
+    
     def submit(self, *args, **kwargs):
         """
         提交任务（带防抖）
         连续快速调用会被合并，只执行最后一次
+        关键改进：
+        1. 防抖期间的任务不会提交到工作线程
+        2. 只有防抖结束后才会真正提交
+        3. 用户快速操作时不会触发多次任务
         """
         with self._lock:
             if self._debounce_job_id is not None:
@@ -93,24 +234,18 @@ class SmartTaskManager:
                     pass
                 self._debounce_job_id = None
             
-            self._pending_args = args
-            self._pending_kwargs = kwargs
-            self._has_pending_task = True
-            
             def delayed_submit():
                 with self._lock:
                     self._debounce_job_id = None
-                    if self._has_pending_task:
-                        self._latest_task_id += 1
-                        task_id = self._latest_task_id
-                        args_to_use = self._pending_args
-                        kwargs_to_use = self._pending_kwargs
-                        self._has_pending_task = False
+                    self._latest_task_id += 1
+                    task_id = self._latest_task_id
                 
-                logger.debug(f"提交任务: task_id={task_id}")
-                self._execute_task(task_id, args_to_use, kwargs_to_use)
+                logger.debug(f"防抖延迟后提交任务: task_id={task_id}")
+                self._submit_to_worker(task_id, args, kwargs)
             
             self._debounce_job_id = self._root.after(self.DEBOUNCE_DELAY_MS, delayed_submit)
+            
+            logger.debug(f"防抖任务已调度，延迟 {self.DEBOUNCE_DELAY_MS}ms 后执行")
     
     def submit_immediate(self, *args, **kwargs):
         """
@@ -118,42 +253,18 @@ class SmartTaskManager:
         用于打开图像等需要立即执行的操作
         """
         with self._lock:
-            self._latest_task_id += 1
-            task_id = self._latest_task_id
-            
             if self._debounce_job_id is not None:
                 try:
                     self._root.after_cancel(self._debounce_job_id)
                 except Exception:
                     pass
                 self._debounce_job_id = None
-            self._has_pending_task = False
+            
+            self._latest_task_id += 1
+            task_id = self._latest_task_id
         
         logger.debug(f"立即提交任务: task_id={task_id}")
-        self._execute_task(task_id, args, kwargs)
-    
-    def _execute_task(self, task_id: int, args, kwargs):
-        """在后台线程执行任务"""
-        
-        def task_wrapper():
-            try:
-                start_time = time.time()
-                logger.debug(f"开始执行任务: task_id={task_id}")
-                
-                result = self._worker_func(*args, **kwargs)
-                
-                elapsed = time.time() - start_time
-                logger.debug(f"任务执行完成: task_id={task_id}, 耗时={elapsed:.3f}秒")
-                
-                self._result_queue.put((task_id, result))
-                
-            except Exception as e:
-                logger.error(f"任务执行失败: task_id={task_id}, error={e}")
-                logger.error(traceback.format_exc())
-                self._result_queue.put((task_id, Exception(str(e))))
-        
-        thread = threading.Thread(target=task_wrapper, daemon=True)
-        thread.start()
+        self._submit_to_worker(task_id, args, kwargs)
     
     def is_latest_task(self, task_id: int) -> bool:
         """检查任务是否仍是最新的"""
@@ -165,8 +276,16 @@ class SmartTaskManager:
         with self._lock:
             return self._latest_task_id
     
+    def get_pending_task_count(self) -> int:
+        """获取队列中待处理的任务数（始终为0，因为只保留最新任务）"""
+        return 0
+    
     def stop(self):
         """停止任务管理器"""
+        self._stop_event.set()
+        self._cancel_event.set()
+        self._new_task_event.set()
+        
         with self._lock:
             if self._debounce_job_id is not None:
                 try:
@@ -181,6 +300,8 @@ class SmartTaskManager:
                 except Exception:
                     pass
                 self._check_result_job_id = None
+        
+        logger.info("CancellableTaskManager 已停止")
 
 
 class EdgeDetectionGUI:
@@ -208,7 +329,7 @@ class EdgeDetectionGUI:
             self.edge_result: Optional[np.ndarray] = None
             self.optimized_result: Optional[np.ndarray] = None
             
-            self._task_manager: Optional[SmartTaskManager] = None
+            self._task_manager: Optional[CancellableTaskManager] = None
             
             self.preprocessor = Preprocessor(**DEFAULT_PARAMS["preprocessing"])
             self.edge_detector = EdgeDetector()
@@ -223,10 +344,10 @@ class EdgeDetectionGUI:
             self._create_main_layout()
             self._bind_events()
             
-            self._task_manager = SmartTaskManager(
+            self._task_manager = CancellableTaskManager(
                 self.root,
                 self._process_image_worker,
-                self._on_processing
+                self._on_processing_complete
             )
             
             logger.info("EdgeDetectionGUI初始化完成")
@@ -236,12 +357,285 @@ class EdgeDetectionGUI:
             logger.error(traceback.format_exc())
             raise
     
-    def _process_image_worker(self, 
+    def _process_image_worker(self,
+                               is_cancelled: Callable[[], bool],
                                image: np.ndarray,
                                blur_kernel: int,
                                blur_method: str,
                                algorithm: str,
-                               params: Dict
+                               params: Dict,
+                               enable_optimization: bool,
+                               opt_kernel: int,
+                               opt_min_area: int) -> Dict[str, Any]:
+        """
+        后台线程执行图像处理（支持取消）
+        
+        Args:
+            is_cancelled: 检查任务是否被取消的回调函数
+            其他参数: 图像处理参数
+        """
+        try:
+            start_time = time.time()
+            logger.debug("开始后台图像处理...")
+            
+            if is_cancelled():
+                raise TaskCancelledException()
+            
+            gray, denoised = self.preprocessor.preprocess(
+                image,
+                blur_method=blur_method,
+                kernel_size=blur_kernel
+            )
+            
+            if is_cancelled():
+                raise TaskCancelledException()
+            
+            edge_result = self.edge_detector.detect(
+                denoised,
+                method=algorithm,
+                **params
+            )
+            
+            if is_cancelled():
+                raise TaskCancelledException()
+            
+            optimized_result = None
+            if enable_optimization:
+                try:
+                    optimized_result = self.edge_optimizer.optimize(
+                        edge_result,
+                        remove_noise=True,
+                        connect_breaks=True,
+                        thin_edges=False,
+                        min_noise_area=opt_min_area,
+                        connect_kernel=opt_kernel
+                    )
+                except Exception as e:
+                    logger.warning(f"边缘优化失败: {e}，将使用未优化的结果")
+            
+            if is_cancelled():
+                raise TaskCancelledException()
+            
+            elapsed = time.time() - start_time
+            logger.debug(f"后台图像处理完成，耗时: {elapsed:.3f}秒")
+            
+            return {
+                "gray": gray,
+                "denoised": denoised,
+                "edge_result": edge_result,
+                "optimized_result": optimized_result
+            }
+            
+        except TaskCancelledException:
+            logger.debug("图像处理任务被取消")
+            raise
+            
+        except Exception as e:
+            logger.error(f"后台图像处理失败: {e}")
+            raise
+    
+    def _on_processing_complete(self, task_id: int, result: Any):
+        """
+        图像处理完成后的回调函数
+        """
+        try:
+            if isinstance(result, Exception):
+                logger.error(f"任务处理失败: {result}")
+                messagebox.showerror("错误", f"图像处理失败:\n{str(result)}")
+                return
+            
+            if result is None:
+                logger.warning("处理结果为空")
+                return
+            
+            if "gray" in result:
+                self.gray_image = result["gray"]
+            if "denoised" in result:
+                self.denoised_image = result["denoised"]
+            if "edge_result" in result:
+                self.edge_result = result["edge_result"]
+            if "optimized_result" in result:
+                self.optimized_result = result["optimized_result"]
+            
+            self._update_display()
+            
+        except Exception as e:
+            logger.error(f"处理结果时发生错误: {e}")
+            logger.error(traceback.format_exc())
+    
+    def _create_menu(self):
+        try:
+            menubar = tk.Menu(self.root)
+            self.root.config(menu=menubar)
+            
+            file_menu = tk.Menu(menubar, tearoff=0)
+            menubar.add_cascade(label="文件", menu=file_menu)
+            file_menu.add_command(label="打开图像", command=self._open_image)
+            file_menu.add_separator()
+            file_menu.add_command(label="保存结果", command=self._save_result)
+            file_menu.add_separator()
+            file_menu.add_command(label="退出", command=self.root.quit)
+            
+            help_menu = tk.Menu(menubar, tearoff=0)
+            menubar.add_cascade(label="帮助", menu=help_menu)
+            help_menu.add_command(label="关于", command=self._show_about)
+            
+            logger.debug("菜单创建完成")
+        except Exception as e:
+            logger.error(f"创建菜单时发生异常: {type(e).__name__}: {e}")
+    
+    def _create_main_layout(self):
+        try:
+            main_frame = ttk.Frame(self.root, padding=10)
+            main_frame.pack(fill=tk.BOTH, expand=True)
+            
+            left_panel = ttk.Frame(main_frame, width=350)
+            left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+            left_panel.pack_propagate(False)
+            
+            self._create_control_panel(left_panel)
+            
+            right_panel = ttk.Frame(main_frame)
+            right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+            
+            self._create_image_display(right_panel)
+            
+            logger.debug("主布局创建完成")
+        except Exception as e:
+            logger.error(f"创建主布局时发生异常: {type(e).__name__}: {e}")
+            raise
+    
+    def _create_control_panel(self, parent):
+        try:
+            canvas = tk.Canvas(parent, highlightthickness=0)
+            scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+            scrollable_frame = ttk.Frame(canvas)
+            
+            scrollable_frame.bind(
+                "<Configure>",
+                lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+            )
+            
+            canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+            canvas.configure(yscrollcommand=scrollbar.set)
+            
+            canvas.pack(side="left", fill="both", expand=True)
+            scrollbar.pack(side="right", fill="y")
+            
+            self._create_file_controls(scrollable_frame)
+            
+            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+            
+            self._create_preprocessing_controls(scrollable_frame)
+            
+            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+            
+            self._create_algorithm_controls(scrollable_frame)
+            
+            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+            
+            self._create_optimization_controls(scrollable_frame)
+            
+            ttk.Separator(scrollable_frame, orient="horizontal").pack(fill="x", pady=15)
+            
+            self._create_comparison_controls(scrollable_frame)
+            
+            logger.debug("控制面板创建完成")
+        except Exception as e:
+            logger.error(f"创建控制面板时发生异常: {type(e).__name__}: {e}")
+            raise
+    
+    def _create_file_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="文件操作", padding=10)
+        frame.pack(fill="x", pady=5)
+        
+        ttk.Button(frame, text="打开图像", command=self._open_image).pack(fill="x", pady=5)
+        ttk.Button(frame, text="保存结果", command=self._save_result).pack(fill="x", pady=5)
+        
+        self.file_label = ttk.Label(frame, text="未加载图像", wraplength=300)
+        self.file_label.pack(fill="x", pady=5)
+    
+    def _create_preprocessing_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="预处理设置", padding=10)
+        frame.pack(fill="x", pady=5)
+        
+        ttk.Label(frame, text="去噪方法:").pack(anchor="w")
+        blur_combo = ttk.Combobox(frame, textvariable=self.blur_method, 
+                                   values=["gaussian", "median", "bilateral"],
+                                   state="readonly", width=20)
+        blur_combo.pack(fill="x", pady=5)
+        blur_combo.bind("<<ComboboxSelected>>", self._on_param_change)
+        
+        ttk.Label(frame, text="卷积核大小:").pack(anchor="w")
+        self.blur_kernel_var = tk.IntVar(value=DEFAULT_PARAMS["preprocessing"]["blur_kernel"])
+        blur_scale = ttk.Scale(frame, from_=1, to=31, variable=self.blur_kernel_var,
+                               orient="horizontal", command=self._on_param_change)
+        blur_scale.pack(fill="x", pady=5)
+        self.blur_kernel_label = ttk.Label(frame, text=f"当前值: {self.blur_kernel_var.get()}")
+        self.blur_kernel_label.pack(anchor="w")
+    
+    def _create_algorithm_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="边缘检测算法", padding=10)
+        frame.pack(fill="x", pady=5)
+        
+        algorithms = [
+            ("Canny (推荐)", "canny"),
+            ("Sobel", "sobel"),
+            ("Laplacian", "laplacian"),
+            ("Prewitt", "prewitt"),
+            ("Roberts", "roberts")
+        ]
+        
+        for text, value in algorithms:
+            rb = ttk.Radiobutton(frame, text=text, value=value, 
+                                 variable=self.current_algorithm,
+                                 command=self._on_algorithm_change)
+            rb.pack(anchor="w", pady=2)
+        
+        ttk.Separator(frame, orient="horizontal").pack(fill="x", pady=10)
+        
+        self.param_frame = ttk.Frame(frame)
+        self.param_frame.pack(fill="x")
+        
+        self._update_param_controls()
+    
+    def _update_param_controls(self):
+        try:
+            for widget in self.param_frame.winfo_children():
+                widget.destroy()
+            
+            algorithm = self.current_algorithm.get()
+            logger.debug(f"更新参数控件: algorithm={algorithm}")
+            
+            if algorithm == "canny":
+                self._create_canny_controls()
+            elif algorithm == "sobel":
+                self._create_sobel_controls()
+            elif algorithm == "laplacian":
+                self._create_laplacian_controls()
+            else:
+                self._create_no_param_controls(algorithm)
+                
+        except Exception as e:
+            logger.error(f"更新参数控件时发生异常: {type(e).__name__}: {e}")
+    
+    def _create_no_param_controls(self, algorithm: str):
+        """为无参数的算法创建提示"""
+        label = ttk.Label(self.param_frame, 
+                          text=f"{algorithm.capitalize()} 算法\n无需额外参数设置",
+                          font=("Arial", 10, "italic"),
+                          foreground="gray")
+        label.pack(pady=20)
+    
+    def _create_canny_controls(self):
+        ttk.Label(self.param_frame, text="低阈值 (Threshold1):").pack(anchor="w")
+        self.canny_th1_var = tk.IntVar(value=DEFAULT_PARAMS["canny"]["threshold1"])
+        scale1 = ttk.Scale(self.param_frame, from_=0, to=255, variable=self.canny_th1_var,
+                           orient="horizontal", command=self._on_param_change)
+        scale1.pack(fill="x", pady=2)
+        self.canny_th1_label = ttk.Label(self.param_frame, text=f"当前值: {self.canny_th1_var.get()}")
+        self.canny_th1_label.pack(anchor="w")
+        
         ttk.Label(self.param_frame, text="高阈值 (Threshold2):").pack(anchor="w", pady=(10, 0))
         self.canny_th2_var = tk.IntVar(value=DEFAULT_PARAMS["canny"]["threshold2"])
         scale2 = ttk.Scale(self.param_frame, from_=0, to=255, variable=self.canny_th2_var,
@@ -278,6 +672,12 @@ class EdgeDetectionGUI:
                                 values=[0, 1, 2], state="readonly", width=10)
         dy_combo.pack(anchor="w", pady=2)
         dy_combo.bind("<<ComboboxSelected>>", self._on_param_change)
+        
+        warning_label = ttk.Label(self.param_frame, 
+                                   text="注意: dx和dy不能同时为0",
+                                   font=("Arial", 9),
+                                   foreground="red")
+        warning_label.pack(anchor="w", pady=(10, 0))
     
     def _create_laplacian_controls(self):
         ttk.Label(self.param_frame, text="卷积核大小:").pack(anchor="w")
@@ -424,8 +824,7 @@ class EdgeDetectionGUI:
             
             if self.current_image is not None:
                 self.file_label.config(text=os.path.basename(filepath))
-                self._process_image()
-                self._update_display()
+                self._process_image_async(immediate=True)
                 logger.info(f"图像加载成功: {filepath}")
             else:
                 messagebox.showerror("错误", "无法读取图像文件")
@@ -474,15 +873,27 @@ class EdgeDetectionGUI:
             logger.error(traceback.format_exc())
             messagebox.showerror("错误", f"保存结果时发生错误:\n{str(e)}")
     
-    def _process_image(self):
+    def _process_image_async(self, immediate: bool = False):
+        """
+        异步处理图像（使用改进的任务管理器）
+        
+        关键改进：
+        1. 使用单一工作线程，避免线程数增长
+        2. 防抖延迟：用户快速操作时只执行最后一次
+        3. 只保留最新任务，旧任务结果自动丢弃
+        4. 工作线程执行前会检查是否是最新任务
+        
+        Args:
+            immediate: 是否立即执行（不带防抖），用于打开图像等重要操作
+        """
         try:
             if self.current_image is None:
-                logger.warning("_process_image: current_image为None")
+                logger.warning("_process_image_async: current_image为None")
                 return
             
             valid, error_msg = validate_image(self.current_image, allow_empty=False)
             if not valid:
-                logger.error(f"_process_image: 图像验证失败 - {error_msg}")
+                logger.error(f"_process_image_async: 图像验证失败 - {error_msg}")
                 return
             
             blur_kernel = self.blur_kernel_var.get()
@@ -490,37 +901,9 @@ class EdgeDetectionGUI:
                 blur_kernel += 1
             
             blur_method = self.blur_method.get()
-            logger.debug(f"开始预处理: blur_method={blur_method}, kernel_size={blur_kernel}")
-            
-            self.gray_image, self.denoised_image = self.preprocessor.preprocess(
-                self.current_image,
-                blur_method=blur_method,
-                kernel_size=blur_kernel
-            )
-            
-            self._detect_edges()
-            
-            logger.debug("图像处理完成")
-            
-        except Exception as e:
-            logger.error(f"处理图像时发生异常: {type(e).__name__}: {e}")
-            logger.error(traceback.format_exc())
-            messagebox.showerror("错误", f"处理图像时发生错误:\n{str(e)}")
-    
-    def _detect_edges(self):
-        try:
-            if self.denoised_image is None:
-                logger.warning("_detect_edges: denoised_image为None")
-                return
-            
-            valid, error_msg = validate_image(self.denoised_image, allow_empty=False)
-            if not valid:
-                logger.error(f"_detect_edges: 图像验证失败 - {error_msg}")
-                return
-            
             algorithm = self.current_algorithm.get()
-            params = {}
             
+            params = {}
             if algorithm == "canny":
                 params = {
                     "threshold1": self.canny_th1_var.get(),
@@ -528,62 +911,50 @@ class EdgeDetectionGUI:
                     "apertureSize": self.canny_aperture_var.get()
                 }
             elif algorithm == "sobel":
+                dx = self.sobel_dx_var.get()
+                dy = self.sobel_dy_var.get()
+                
+                if dx == 0 and dy == 0:
+                    logger.warning("Sobel: dx和dy同时为0，已自动设置dx=1, dy=1")
+                    dx, dy = 1, 1
+                
                 params = {
                     "ksize": self.sobel_ksize_var.get(),
-                    "dx": self.sobel_dx_var.get(),
-                    "dy": self.sobel_dy_var.get()
+                    "dx": dx,
+                    "dy": dy
                 }
             elif algorithm == "laplacian":
                 params = {
                     "ksize": self.lap_ksize_var.get()
                 }
             
-            logger.debug(f"开始边缘检测: algorithm={algorithm}, params={params}")
-            
-            self.edge_result = self.edge_detector.detect(
-                self.denoised_image,
-                method=algorithm,
-                **params
-            )
-            
-            if self.show_optimized.get():
-                self._optimize_edges()
-            
-            logger.debug("边缘检测完成")
-            
-        except Exception as e:
-            logger.error(f"边缘检测时发生异常: {type(e).__name__}: {e}")
-            logger.error(traceback.format_exc())
-            messagebox.showerror("错误", f"边缘检测失败:\n{str(e)}")
-    
-    def _optimize_edges(self):
-        try:
-            if self.edge_result is None:
-                logger.warning("_optimize_edges: edge_result为None")
-                return
-            
-            valid, error_msg = validate_image(self.edge_result, allow_empty=False)
-            if not valid:
-                logger.error(f"_optimize_edges: 图像验证失败 - {error_msg}")
-                return
-            
-            logger.debug("开始边缘优化")
-            
-            self.optimized_result = self.edge_optimizer.optimize(
-                self.edge_result,
-                remove_noise=True,
-                connect_breaks=True,
-                thin_edges=False,
-                min_noise_area=self.opt_min_area_var.get(),
-                connect_kernel=self.opt_kernel_var.get()
-            )
-            
-            logger.debug("边缘优化完成")
+            if self._task_manager:
+                if immediate:
+                    self._task_manager.submit_immediate(
+                        self.current_image,
+                        blur_kernel,
+                        blur_method,
+                        algorithm,
+                        params,
+                        self.show_optimized.get(),
+                        self.opt_kernel_var.get(),
+                        self.opt_min_area_var.get()
+                    )
+                else:
+                    self._task_manager.submit(
+                        self.current_image,
+                        blur_kernel,
+                        blur_method,
+                        algorithm,
+                        params,
+                        self.show_optimized.get(),
+                        self.opt_kernel_var.get(),
+                        self.opt_min_area_var.get()
+                    )
             
         except Exception as e:
-            logger.error(f"边缘优化时发生异常: {type(e).__name__}: {e}")
+            logger.error(f"异步处理图像时发生异常: {type(e).__name__}: {e}")
             logger.error(traceback.format_exc())
-            messagebox.showerror("错误", f"边缘优化失败:\n{str(e)}")
     
     def _update_display(self):
         try:
@@ -633,12 +1004,6 @@ class EdgeDetectionGUI:
     def _safe_convert_for_display(self, image: np.ndarray) -> np.ndarray:
         """
         安全地将图像转换为适合显示的格式
-        
-        Args:
-            image: 输入图像
-        
-        Returns:
-            适合PIL显示的RGB格式图像
         """
         valid, error_msg = validate_image(image, allow_empty=False)
         if not valid:
@@ -708,6 +1073,10 @@ class EdgeDetectionGUI:
             logger.error(traceback.format_exc())
     
     def _on_param_change(self, *args):
+        """
+        参数改变时的处理函数
+        使用防抖延迟，避免用户快速拖动滑块时触发多次处理
+        """
         try:
             if hasattr(self, 'blur_kernel_label'):
                 self.blur_kernel_label.config(text=f"当前值: {self.blur_kernel_var.get()}")
@@ -721,8 +1090,7 @@ class EdgeDetectionGUI:
                 self.opt_min_area_label.config(text=f"当前值: {self.opt_min_area_var.get()}")
             
             if self.current_image is not None:
-                self._process_image()
-                self._update_display()
+                self._process_image_async(immediate=False)
                 
         except Exception as e:
             logger.error(f"参数改变时发生异常: {type(e).__name__}: {e}")
@@ -731,8 +1099,7 @@ class EdgeDetectionGUI:
         try:
             self._update_param_controls()
             if self.current_image is not None:
-                self._process_image()
-                self._update_display()
+                self._process_image_async(immediate=True)
         except Exception as e:
             logger.error(f"算法改变时发生异常: {type(e).__name__}: {e}")
     
@@ -837,9 +1204,9 @@ class EdgeDetectionGUI:
             messagebox.showinfo(
                 "关于",
                 "基于OpenCV的图像边缘检测系统\n\n"
-                "版本: 2.0.0\n\n"
+                "版本: 4.0.0\n\n"
                 "支持的算法:\n"
-                "- Canny边缘检测\n"
+                "- Canny边缘检测 (推荐)\n"
                 "- Sobel边缘检测\n"
                 "- Laplacian边缘检测\n"
                 "- Prewitt边缘检测\n"
@@ -849,7 +1216,12 @@ class EdgeDetectionGUI:
                 "- 完善的输入校验\n"
                 "- 详细的异常处理\n"
                 "- 颜色通道自动检测\n"
-                "- GUI环境兼容性检查"
+                "- GUI环境兼容性检查\n"
+                "- 单一工作线程，界面流畅\n"
+                "- 参数调整防抖 (200ms)\n"
+                "- 真正的任务取消机制\n"
+                "- 旧任务可被主动中断\n"
+                "- 只保留最新任务结果"
             )
         except Exception as e:
             logger.error(f"显示关于对话框时发生异常: {type(e).__name__}: {e}")
